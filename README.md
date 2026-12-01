@@ -29,6 +29,12 @@ Gluten is a Spark plugin. It hands Spark SQL / DataFrame work to **Velox**, a na
 
 ## Download
 
+> **Test build with fixes, on branch `security-fixes-nulltype`:** [`v1.5.0-spark3.2.1-nulltype-fix-security`](../../releases/tag/v1.5.0-spark3.2.1-nulltype-fix-security) adds two things to the jar below:
+> - support for Spark `NullType` columns in `first()` / `last()` (Velox error `Unknown input type for first aggregation UNKNOWN`)
+> - upgrades of the third-party libraries bundled in the jar (protobuf, Guava, Gson) to fix known CVEs
+>
+> See [SECURITY-REPORT.md](SECURITY-REPORT.md) for what was and wasn't fixed, and [docs/BUILD-NULLTYPE-SECURITY.md](docs/BUILD-NULLTYPE-SECURITY.md) for how it's built. It's tested on Spark 3.2.1 in local mode, but not yet on a CDP cluster.
+
 The jar is 129 MB, too big for a normal git file, so it's attached to the **[Releases](../../releases)** page.
 
 | File | |

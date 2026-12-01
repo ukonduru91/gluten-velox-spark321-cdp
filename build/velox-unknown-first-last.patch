@@ -1,0 +1,235 @@
+From 2cd961b5b22998e8c8d3cdfd9ca0c9a5ffbee81d Mon Sep 17 00:00:00 2001
+From: "Rex(Hui) An" <rexan@apache.org>
+Date: Sat, 31 Oct 2026 06:30:52 +0800
+Subject: [PATCH] feat: Support UNKNOWN in Spark first and last aggregates
+
+Spark `first`, `first_ignore_null`, `last`, and `last_ignore_null` fail during aggregate initialization when their input type is `UNKNOWN`, even when every input value is NULL.
+
+Handle `UNKNOWN` in the shared first/last aggregate factory. Since `UNKNOWN` values are always NULL, the aggregates return a NULL result with the original `UNKNOWN` type.
+
+Differential Revision: D128242923
+
+Pull Request resolved: https://github.com/facebookincubator/velox/pull/19524
+---
+ velox/docs/functions/spark/aggregate.rst      | 16 +++--
+ .../aggregates/FirstLastAggregate.cpp         |  4 ++
+ .../aggregates/tests/FirstAggregateTest.cpp   | 65 ++++++++++++++++++
+ .../aggregates/tests/LastAggregateTest.cpp    | 67 +++++++++++++++++++
+ 4 files changed, 148 insertions(+), 4 deletions(-)
+
+diff --git a/velox/docs/functions/spark/aggregate.rst b/velox/docs/functions/spark/aggregate.rst
+index 7c210960bc5..d2b4dc2788d 100644
+--- a/velox/docs/functions/spark/aggregate.rst
++++ b/velox/docs/functions/spark/aggregate.rst
+@@ -155,11 +155,15 @@ General Aggregate Functions
+ 
+ .. spark:function:: first(x) -> x
+ 
+-    Returns the first value of `x`.
++    Returns the first value of ``x``. Supported scalar types are BOOLEAN, TINYINT,
++    SMALLINT, INTEGER, BIGINT, REAL, DOUBLE, DECIMAL, DATE, TIME, TIMESTAMP,
++    INTERVAL DAY TO SECOND, INTERVAL YEAR TO MONTH, and UNKNOWN. VARCHAR,
++    VARBINARY, ARRAY, MAP, and ROW are also supported.
+ 
+ .. spark:function:: first_ignore_null(x) -> x
+ 
+-    Returns the first non-null value of `x`.
++    Returns the first non-null value of ``x``. Supports the same types as
++    :spark:func:`first`.
+ 
+ .. spark:function:: kurtosis(x) -> double
+ 
+@@ -169,11 +173,15 @@ General Aggregate Functions
+ 
+ .. spark:function:: last(x) -> x
+ 
+-    Returns the last value of `x`.
++    Returns the last value of ``x``. Supported scalar types are BOOLEAN, TINYINT,
++    SMALLINT, INTEGER, BIGINT, REAL, DOUBLE, DECIMAL, DATE, TIME, TIMESTAMP,
++    INTERVAL DAY TO SECOND, INTERVAL YEAR TO MONTH, and UNKNOWN. VARCHAR,
++    VARBINARY, ARRAY, MAP, and ROW are also supported.
+ 
+ .. spark:function:: last_ignore_null(x) -> x
+ 
+-    Returns the last non-null value of `x`.
++    Returns the last non-null value of ``x``. Supports the same types as
++    :spark:func:`last`.
+ 
+ .. spark:function:: max(x) -> [same as x]
+ 
+diff --git a/velox/functions/sparksql/aggregates/FirstLastAggregate.cpp b/velox/functions/sparksql/aggregates/FirstLastAggregate.cpp
+index 4422953ca6a..9d8eacc603a 100644
+--- a/velox/functions/sparksql/aggregates/FirstLastAggregate.cpp
++++ b/velox/functions/sparksql/aggregates/FirstLastAggregate.cpp
+@@ -492,6 +492,10 @@ AggregateRegistrationResult registerFirstLast(
+           case TypeKind::HUGEINT:
+             return std::make_unique<TClass<ignoreNull, int128_t, true>>(
+                 resultType);
++          case TypeKind::UNKNOWN:
++            // UNKNOWN values are always null, so no value payload is needed.
++            return std::make_unique<TClass<ignoreNull, UnknownValue, true>>(
++                resultType);
+           case TypeKind::VARBINARY:
+           case TypeKind::VARCHAR:
+           case TypeKind::ARRAY:
+diff --git a/velox/functions/sparksql/aggregates/tests/FirstAggregateTest.cpp b/velox/functions/sparksql/aggregates/tests/FirstAggregateTest.cpp
+index b80dede536c..d325b632cff 100644
+--- a/velox/functions/sparksql/aggregates/tests/FirstAggregateTest.cpp
++++ b/velox/functions/sparksql/aggregates/tests/FirstAggregateTest.cpp
+@@ -149,6 +149,71 @@ TEST_F(FirstAggregateTest, bigint) {
+   testAggregate<int64_t>();
+ }
+ 
++TEST_F(FirstAggregateTest, unknownInput) {
++  const std::vector<std::string> aggregates{
++      "spark_first(c1)", "spark_first_ignore_null(c1)"};
++  auto expectedGlobal = makeRowVector({
++      makeAllNullFlatVector<UnknownValue>(1),
++      makeAllNullFlatVector<UnknownValue>(1),
++  });
++
++  const std::vector<VectorPtr> inputs{
++      makeAllNullFlatVector<UnknownValue>(4),
++      BaseVector::createNullConstant(UNKNOWN(), 4, pool()),
++      makeAllNullFlatVector<UnknownValue>(0),
++  };
++  for (const auto& values : inputs) {
++    SCOPED_TRACE(values->toString());
++    auto input = makeRowVector({
++        makeFlatVector<int32_t>(
++            values->size(), [](auto row) { return row % 2; }),
++        values,
++    });
++    const auto numGroups = values->size() == 0 ? 0 : 2;
++    auto expectedGrouped = makeRowVector({
++        makeFlatVector<int32_t>(numGroups, [](auto row) { return row; }),
++        makeAllNullFlatVector<UnknownValue>(numGroups),
++        makeAllNullFlatVector<UnknownValue>(numGroups),
++    });
++
++    testAggregations({input}, {}, aggregates, {expectedGlobal});
++    testAggregations({input}, {"c0"}, aggregates, {expectedGrouped});
++  }
++}
++
++TEST_F(FirstAggregateTest, unknownIntermediateAndFinalInputs) {
++  auto intermediateType = ROW({UNKNOWN(), BOOLEAN()});
++  auto intermediateRows = makeRowVector({
++      makeAllNullFlatVector<UnknownValue>(2),
++      makeFlatVector<bool>({false, true}),
++  });
++  auto intermediateInput = makeRowVector({intermediateRows});
++  auto intermediatePlan =
++      PlanBuilder()
++          .values({intermediateInput})
++          .singleAggregation(
++              {},
++              {"spark_first_merge(c0)", "spark_first_ignore_null_merge(c0)"})
++          .planNode();
++  AssertQueryBuilder(intermediatePlan)
++      .assertResults(makeRowVector({
++          BaseVector::createNullConstant(intermediateType, 1, pool()),
++          BaseVector::createNullConstant(intermediateType, 1, pool()),
++      }));
++
++  auto finalPlan = PlanBuilder()
++                       .values({intermediateInput})
++                       .finalAggregation(
++                           {},
++                           {"spark_first(c0)", "spark_first_ignore_null(c0)"},
++                           {{UNKNOWN()}, {UNKNOWN()}})
++                       .planNode();
++  AssertQueryBuilder(finalPlan).assertResults(makeRowVector({
++      makeAllNullFlatVector<UnknownValue>(1),
++      makeAllNullFlatVector<UnknownValue>(1),
++  }));
++}
++
+ TEST_F(FirstAggregateTest, real) {
+   testAggregate<float>();
+ }
+diff --git a/velox/functions/sparksql/aggregates/tests/LastAggregateTest.cpp b/velox/functions/sparksql/aggregates/tests/LastAggregateTest.cpp
+index 411cd117aaf..77f004344ef 100644
+--- a/velox/functions/sparksql/aggregates/tests/LastAggregateTest.cpp
++++ b/velox/functions/sparksql/aggregates/tests/LastAggregateTest.cpp
+@@ -22,6 +22,9 @@ namespace facebook::velox::functions::aggregate::sparksql::test {
+ 
+ namespace {
+ 
++using facebook::velox::exec::test::AssertQueryBuilder;
++using facebook::velox::exec::test::PlanBuilder;
++
+ class LastAggregateTest : public aggregate::test::AggregationTestBase {
+  protected:
+   void SetUp() override {
+@@ -142,6 +145,70 @@ TEST_F(LastAggregateTest, bigint) {
+   testAggregate<int64_t>();
+ }
+ 
++TEST_F(LastAggregateTest, unknownInput) {
++  const std::vector<std::string> aggregates{
++      "spark_last(c1)", "spark_last_ignore_null(c1)"};
++  auto expectedGlobal = makeRowVector({
++      makeAllNullFlatVector<UnknownValue>(1),
++      makeAllNullFlatVector<UnknownValue>(1),
++  });
++
++  const std::vector<VectorPtr> inputs{
++      makeAllNullFlatVector<UnknownValue>(4),
++      BaseVector::createNullConstant(UNKNOWN(), 4, pool()),
++      makeAllNullFlatVector<UnknownValue>(0),
++  };
++  for (const auto& values : inputs) {
++    SCOPED_TRACE(values->toString());
++    auto input = makeRowVector({
++        makeFlatVector<int32_t>(
++            values->size(), [](auto row) { return row % 2; }),
++        values,
++    });
++    const auto numGroups = values->size() == 0 ? 0 : 2;
++    auto expectedGrouped = makeRowVector({
++        makeFlatVector<int32_t>(numGroups, [](auto row) { return row; }),
++        makeAllNullFlatVector<UnknownValue>(numGroups),
++        makeAllNullFlatVector<UnknownValue>(numGroups),
++    });
++
++    testAggregations({input}, {}, aggregates, {expectedGlobal});
++    testAggregations({input}, {"c0"}, aggregates, {expectedGrouped});
++  }
++}
++
++TEST_F(LastAggregateTest, unknownIntermediateAndFinalInputs) {
++  auto intermediateType = ROW({UNKNOWN(), BOOLEAN()});
++  auto intermediateRows = makeRowVector({
++      makeAllNullFlatVector<UnknownValue>(2),
++      makeFlatVector<bool>({false, true}),
++  });
++  auto intermediateInput = makeRowVector({intermediateRows});
++  auto intermediatePlan =
++      PlanBuilder()
++          .values({intermediateInput})
++          .singleAggregation(
++              {}, {"spark_last_merge(c0)", "spark_last_ignore_null_merge(c0)"})
++          .planNode();
++  AssertQueryBuilder(intermediatePlan)
++      .assertResults(makeRowVector({
++          BaseVector::createNullConstant(intermediateType, 1, pool()),
++          BaseVector::createNullConstant(intermediateType, 1, pool()),
++      }));
++
++  auto finalPlan = PlanBuilder()
++                       .values({intermediateInput})
++                       .finalAggregation(
++                           {},
++                           {"spark_last(c0)", "spark_last_ignore_null(c0)"},
++                           {{UNKNOWN()}, {UNKNOWN()}})
++                       .planNode();
++  AssertQueryBuilder(finalPlan).assertResults(makeRowVector({
++      makeAllNullFlatVector<UnknownValue>(1),
++      makeAllNullFlatVector<UnknownValue>(1),
++  }));
++}
++
+ TEST_F(LastAggregateTest, real) {
+   testAggregate<float>();
+ }
